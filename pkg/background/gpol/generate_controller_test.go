@@ -789,8 +789,8 @@ func newMirrorFixture(t *testing.T, policy policiesv1beta1.GeneratingPolicyLike,
 		log:        logging.WithName("test-watch-manager"),
 		client:     client,
 		restMapper: mapper,
-		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
-			configMapGVR: {
+		namespacedWatchers: map[watcherKey]*watcher{
+			{gvr: configMapGVR, namespace: mirrorNamespace}: {
 				watcher: watch.NewFake(),
 				metadataCache: map[types.UID]Resource{
 					downstream.GetUID(): {
@@ -804,8 +804,8 @@ func newMirrorFixture(t *testing.T, policy policiesv1beta1.GeneratingPolicyLike,
 				},
 			},
 		},
-		policyRefs: map[string][]schema.GroupVersionResource{policyKey: {configMapGVR}},
-		refCount:   map[schema.GroupVersionResource]int{configMapGVR: 1},
+		namespacedPolicyRefs: map[string][]watcherKey{policyKey: {{gvr: configMapGVR, namespace: mirrorNamespace}}},
+		namespacedRefCount:   map[watcherKey]int{{gvr: configMapGVR, namespace: mirrorNamespace}: 1},
 	}
 	nsResolver := func(name string) *corev1.Namespace {
 		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
@@ -855,7 +855,7 @@ func newMirrorFixture(t *testing.T, policy policiesv1beta1.GeneratingPolicyLike,
 		cachedHash: func() string {
 			wm.lock.Lock()
 			defer wm.lock.Unlock()
-			return wm.dynamicWatchers[configMapGVR].metadataCache[downstream.GetUID()].Hash
+			return wm.namespacedWatchers[watcherKey{gvr: configMapGVR, namespace: mirrorNamespace}].metadataCache[downstream.GetUID()].Hash
 		},
 	}
 }

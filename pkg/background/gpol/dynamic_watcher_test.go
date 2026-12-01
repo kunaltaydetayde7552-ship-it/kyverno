@@ -21,13 +21,16 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	eventsv1 "k8s.io/client-go/kubernetes/typed/events/v1"
 	"k8s.io/client-go/rest"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 type mockRESTMapper struct {
@@ -73,7 +76,10 @@ type MockClient struct {
 	// applyReturns, when set, is what ApplyResource returns.
 	applyReturns *unstructured.Unstructured
 	// listItems, when set, is returned by ListResource instead of the default single empty item.
-	listItems []unstructured.Unstructured
+	listItems      []unstructured.Unstructured
+	listNamespaces []string
+	listFn         func(namespace string) []unstructured.Unstructured
+	dynamicClient  dynamic.Interface
 }
 
 func (m *MockClient) GetKubeClient() kubernetes.Interface {
@@ -83,6 +89,9 @@ func (m *MockClient) GetEventsInterface() eventsv1.EventsV1Interface {
 	return nil
 }
 func (m *MockClient) GetDynamicInterface() dynamic.Interface {
+	if m.dynamicClient != nil {
+		return m.dynamicClient
+	}
 	return dynamic.New(&rest.RESTClient{})
 }
 func (m *MockClient) Discovery() dclient.IDiscovery {
@@ -103,8 +112,12 @@ func (m *MockClient) PatchResource(ctx context.Context, apiVersion string, kind 
 	return nil, nil
 }
 func (m *MockClient) ListResource(ctx context.Context, apiVersion string, kind string, namespace string, lselector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+	m.listNamespaces = append(m.listNamespaces, namespace)
 	if m.err != nil {
 		return nil, m.err
+	}
+	if m.listFn != nil {
+		return &unstructured.UnstructuredList{Items: m.listFn(namespace)}, nil
 	}
 	if m.listItems != nil {
 		return &unstructured.UnstructuredList{Items: m.listItems}, nil
@@ -180,6 +193,300 @@ func TestNewWatchManager(t *testing.T) {
 	log := logging.WithName("test-logging")
 	wm := NewWatchManager(log, client)
 	assert.NotNil(t, &wm)
+}
+
+func TestNamespacedSourceUpdatesAndDeletesReachAllDestinationNamespaces(t *testing.T) {
+	const (
+		policyA = "policy-a"
+		nsA     = "team-a"
+		nsB     = "team-b"
+		nsC     = "team-c"
+	)
+	client := &MockClient{}
+	mapper := &mockRESTMapper{fn: func(_ schema.GroupKind, _ string) (*meta.RESTMapping, error) {
+		return &meta.RESTMapping{Resource: gvr, Scope: meta.RESTScopeNamespace}, nil
+	}}
+	destinationWatcher := func(policy, namespace string, resource *unstructured.Unstructured) *watcher {
+		return &watcher{
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				resource.GetUID(): {
+					Name: resource.GetName(), Namespace: namespace, Labels: resource.GetLabels(),
+					Hash: reportutils.CalculateResourceHash(*resource), Data: resource, PolicyKey: policy,
+				},
+			},
+		}
+	}
+	downstreamB := makeUnstructured("1", "", "v1", "ConfigMap", "generated", nsB, "down-b", nil)
+	downstreamC := makeUnstructured("1", "", "v1", "ConfigMap", "generated", nsC, "down-c", nil)
+	wm := &WatchManager{
+		client: client, restMapper: mapper, log: logging.WithName("namespaced-watchers"),
+		namespacedWatchers: map[watcherKey]*watcher{
+			{gvr: gvr, namespace: nsA}: {watcher: watch.MockWatcher{StopFunc: func() {}}, metadataCache: map[types.UID]Resource{}},
+			{gvr: gvr, namespace: nsB}: destinationWatcher(policyA, nsB, downstreamB),
+			{gvr: gvr, namespace: nsC}: destinationWatcher(policyA, nsC, downstreamC),
+		},
+		namespacedPolicyRefs: map[string][]watcherKey{
+			policyA: {{gvr: gvr, namespace: nsB}, {gvr: gvr, namespace: nsC}},
+		},
+		namespacedRefCount: map[watcherKey]int{
+			{gvr: gvr, namespace: nsB}: 1,
+			{gvr: gvr, namespace: nsC}: 1,
+		},
+		sourcePolicyRefs: map[string][]watcherKey{policyA: {{gvr: gvr, namespace: nsA}}},
+		sourceRefCount:   map[watcherKey]int{{gvr: gvr, namespace: nsA}: 1},
+	}
+
+	client.listFn = func(namespace string) []unstructured.Unstructured {
+		switch namespace {
+		case nsB:
+			return []unstructured.Unstructured{*downstreamB}
+		case nsC:
+			return []unstructured.Unstructured{*downstreamC}
+		default:
+			return nil
+		}
+	}
+	source := makeUnstructured("2", "", "v1", "ConfigMap", "source", nsA, "source-a", nil)
+	wm.handleUpdate(source, gvr)
+	assert.ElementsMatch(t, []string{nsB, nsC}, client.listNamespaces)
+	assert.ElementsMatch(t, []string{"ConfigMap/" + nsB, "ConfigMap/" + nsC}, client.updated)
+
+	wm.handleDelete(source, gvr)
+
+	require.ElementsMatch(t, []string{nsB, nsC, nsB, nsC}, client.listNamespaces)
+	require.ElementsMatch(t, []string{"ConfigMap/" + nsB + "/generated", "ConfigMap/" + nsC + "/generated"}, client.deleted)
+	assert.Empty(t, wm.namespacedWatchers[watcherKey{gvr: gvr, namespace: nsB}].metadataCache)
+	assert.Empty(t, wm.namespacedWatchers[watcherKey{gvr: gvr, namespace: nsC}].metadataCache)
+	assert.Empty(t, wm.dynamicWatchers, "namespaced resources must not use a cluster-wide watcher")
+}
+
+func TestNamespacedWatchersUseNamespaceScopedWatches(t *testing.T) {
+	const (
+		policyA = "policy-a"
+		policyB = "policy-b"
+		nsA     = "team-a"
+		nsB     = "team-b"
+	)
+	watchNamespaceCh := make(chan string, 2)
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependWatchReactor("*", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		watchNamespaceCh <- action.(clienttesting.WatchAction).GetNamespace()
+		return true, watch.NewRaceFreeFake(), nil
+	})
+	mapper := &mockRESTMapper{fn: func(_ schema.GroupKind, _ string) (*meta.RESTMapping, error) {
+		return &meta.RESTMapping{Resource: gvr, Scope: meta.RESTScopeNamespace}, nil
+	}}
+	wm := &WatchManager{
+		client:          &MockClient{dynamicClient: dynamicClient},
+		restMapper:      mapper,
+		log:             logging.WithName("namespaced-watches"),
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{},
+		policyRefs:      map[string][]schema.GroupVersionResource{},
+		refCount:        map[schema.GroupVersionResource]int{},
+	}
+	t.Cleanup(wm.StopWatchers)
+
+	for _, tc := range []struct {
+		policy, namespace string
+	}{
+		{policyA, nsA},
+		{policyB, nsB},
+	} {
+		resource := makeUnstructured("1", "", "v1", "ConfigMap", "generated", tc.namespace, types.UID(tc.policy), nil)
+		require.NoError(t, wm.SyncWatchers(tc.policy, nil, []*unstructured.Unstructured{resource}, false))
+	}
+
+	watchNamespaces := make([]string, 0, 2)
+	for range 2 {
+		select {
+		case namespace := <-watchNamespaceCh:
+			watchNamespaces = append(watchNamespaces, namespace)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for namespace-scoped watches")
+		}
+	}
+	assert.ElementsMatch(t, []string{nsA, nsB}, watchNamespaces)
+	assert.Empty(t, wm.dynamicWatchers, "namespaced resources must not use a cluster-wide watcher")
+}
+
+func TestClusterScopedWatchersUseClusterWideWatchAndList(t *testing.T) {
+	watchNamespaceCh := make(chan string, 1)
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependWatchReactor("*", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		watchNamespaceCh <- action.(clienttesting.WatchAction).GetNamespace()
+		return true, watch.NewRaceFreeFake(), nil
+	})
+	mapper := &mockRESTMapper{fn: func(_ schema.GroupKind, _ string) (*meta.RESTMapping, error) {
+		return &meta.RESTMapping{Resource: gvr, Scope: meta.RESTScopeRoot}, nil
+	}}
+	client := &MockClient{dynamicClient: dynamicClient}
+	downstream := makeUnstructured("1", "", "v1", "ConfigMap", "generated", "", "downstream", nil)
+	client.listItems = []unstructured.Unstructured{*downstream}
+	wm := &WatchManager{client: client, restMapper: mapper, log: logging.WithName("cluster-watchers")}
+	t.Cleanup(wm.StopWatchers)
+
+	require.NoError(t, wm.SyncWatchers("cluster-policy", nil, []*unstructured.Unstructured{downstream}, false))
+	select {
+	case namespace := <-watchNamespaceCh:
+		require.Empty(t, namespace)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the cluster-scoped watch")
+	}
+
+	wm.handleUpdate(makeUnstructured("2", "", "v1", "ConfigMap", "source", "", "source", nil), gvr)
+	require.Equal(t, []string{""}, client.listNamespaces)
+	require.Equal(t, []string{"ConfigMap/"}, client.updated)
+	assert.NotNil(t, wm.dynamicWatchers[gvr])
+	assert.Empty(t, wm.namespacedWatchers)
+}
+
+func TestSyncWatchersRegistersSourceNamespaceWatcher(t *testing.T) {
+	watchNamespaceCh := make(chan string, 2)
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependWatchReactor("*", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		watchNamespaceCh <- action.(clienttesting.WatchAction).GetNamespace()
+		return true, watch.NewRaceFreeFake(), nil
+	})
+	mapper := &mockRESTMapper{fn: func(_ schema.GroupKind, _ string) (*meta.RESTMapping, error) {
+		return &meta.RESTMapping{Resource: gvr, Scope: meta.RESTScopeNamespace}, nil
+	}}
+	destination := makeUnstructured("1", "", "v1", "ConfigMap", "generated", "team-b", "downstream", nil)
+	wm := &WatchManager{
+		client: &MockClient{dynamicClient: dynamicClient}, restMapper: mapper,
+		log: logging.WithName("source-watchers"),
+	}
+	t.Cleanup(wm.StopWatchers)
+	trigger := &kyverno.ResourceSpec{APIVersion: "v1", Kind: "ConfigMap", Namespace: "team-a", Name: "source"}
+	require.NoError(t, wm.SyncWatchers("policy", trigger, []*unstructured.Unstructured{destination}, false))
+
+	watchNamespaces := make([]string, 0, 2)
+	for range 2 {
+		select {
+		case namespace := <-watchNamespaceCh:
+			watchNamespaces = append(watchNamespaces, namespace)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for source and destination watches")
+		}
+	}
+	assert.ElementsMatch(t, []string{"team-a", "team-b"}, watchNamespaces)
+	assert.Empty(t, wm.namespacedWatchers[watcherKey{gvr: gvr, namespace: "team-a"}].metadataCache)
+	assert.Contains(t, wm.namespacedWatchers[watcherKey{gvr: gvr, namespace: "team-b"}].metadataCache, destination.GetUID())
+}
+
+func TestAddSourceWatcherRollsBackFailedRegistrationForRetry(t *testing.T) {
+	watchNamespaceCh := make(chan string, 1)
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependWatchReactor("*", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		watchNamespaceCh <- action.(clienttesting.WatchAction).GetNamespace()
+		return true, watch.NewRaceFreeFake(), nil
+	})
+	wm := &WatchManager{
+		client: &MockClient{dynamicClient: dynamicClient},
+		log:    logging.WithName("source-watch-retry"),
+	}
+	t.Cleanup(wm.StopWatchers)
+	resource := makeUnstructured("", "", "v1", "ConfigMap", "source", "team-a", "source", nil)
+	key := watcherKey{gvr: gvr, namespace: "team-a"}
+
+	require.Error(t, wm.addSourceWatcher("policy", resource, gvr, "team-a"))
+	assert.Empty(t, wm.sourcePolicyRefs["policy"])
+	assert.Zero(t, wm.sourceRefCount[key])
+	assert.NotContains(t, wm.namespacedWatchers, key)
+
+	resource.SetResourceVersion("1")
+	require.NoError(t, wm.addSourceWatcher("policy", resource, gvr, "team-a"))
+	select {
+	case namespace := <-watchNamespaceCh:
+		require.Equal(t, "team-a", namespace)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for retry watch registration")
+	}
+	assert.Contains(t, wm.sourcePolicyRefs["policy"], key)
+	assert.Equal(t, 1, wm.sourceRefCount[key])
+	assert.NotNil(t, wm.namespacedWatchers[key].watcher)
+}
+
+func TestSyncWatchersCleansStaleSourceWatcherOnTriggerNamespaceChange(t *testing.T) {
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependWatchReactor("*", func(clienttesting.Action) (bool, watch.Interface, error) {
+		return true, watch.NewRaceFreeFake(), nil
+	})
+	mapper := &mockRESTMapper{fn: func(_ schema.GroupKind, _ string) (*meta.RESTMapping, error) {
+		return &meta.RESTMapping{Resource: gvr, Scope: meta.RESTScopeNamespace}, nil
+	}}
+	wm := &WatchManager{
+		client: &MockClient{dynamicClient: dynamicClient}, restMapper: mapper,
+		log: logging.WithName("source-watch-cleanup"),
+	}
+	t.Cleanup(wm.StopWatchers)
+	trigger := &kyverno.ResourceSpec{APIVersion: "v1", Kind: "ConfigMap", Name: "source", UID: "trigger"}
+	destinationB := makeUnstructured("1", "", "v1", "ConfigMap", "generated", "team-b", "downstream-b", nil)
+	destinationC := makeUnstructured("1", "", "v1", "ConfigMap", "generated", "team-c", "downstream-c", nil)
+	keyA := watcherKey{gvr: gvr, namespace: "team-a"}
+	keyC := watcherKey{gvr: gvr, namespace: "team-c"}
+
+	trigger.Namespace = "team-a"
+	require.NoError(t, wm.SyncWatchers("policy", trigger, []*unstructured.Unstructured{destinationB}, false))
+	assert.Contains(t, wm.sourcePolicyRefs["policy"], keyA)
+
+	trigger.Namespace = "team-c"
+	require.NoError(t, wm.SyncWatchers("policy", trigger, []*unstructured.Unstructured{destinationC}, false))
+	assert.NotContains(t, wm.sourcePolicyRefs["policy"], keyA)
+	assert.Zero(t, wm.sourceRefCount[keyA])
+	assert.NotContains(t, wm.namespacedWatchers, keyA)
+	assert.Contains(t, wm.sourcePolicyRefs["policy"], keyC)
+	assert.Equal(t, 1, wm.sourceRefCount[keyC])
+	assert.NotNil(t, wm.namespacedWatchers[keyC].watcher)
+}
+
+func TestSyncWatchersKeepsSharedSourceWatcherUntilAllTriggersRelease(t *testing.T) {
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependWatchReactor("*", func(clienttesting.Action) (bool, watch.Interface, error) {
+		return true, watch.NewRaceFreeFake(), nil
+	})
+	mapper := &mockRESTMapper{fn: func(_ schema.GroupKind, _ string) (*meta.RESTMapping, error) {
+		return &meta.RESTMapping{Resource: gvr, Scope: meta.RESTScopeNamespace}, nil
+	}}
+	wm := &WatchManager{
+		client: &MockClient{dynamicClient: dynamicClient}, restMapper: mapper,
+		log: logging.WithName("shared-source-watchers"),
+	}
+	t.Cleanup(wm.StopWatchers)
+	triggerOne := &kyverno.ResourceSpec{APIVersion: "v1", Kind: "ConfigMap", Name: "source-one", UID: "trigger-one"}
+	triggerTwo := &kyverno.ResourceSpec{APIVersion: "v1", Kind: "ConfigMap", Name: "source-two", UID: "trigger-two"}
+	keyA := watcherKey{gvr: gvr, namespace: "team-a"}
+	keyC := watcherKey{gvr: gvr, namespace: "team-c"}
+
+	triggerOne.Namespace = "team-a"
+	destinationOne := makeUnstructured("1", "", "v1", "ConfigMap", "generated-one", "team-b", "downstream-one", map[string]string{
+		common.GenerateTriggerUIDLabel: string(triggerOne.UID),
+	})
+	require.NoError(t, wm.SyncWatchers("policy", triggerOne, []*unstructured.Unstructured{destinationOne}, false))
+
+	triggerTwo.Namespace = "team-a"
+	destinationTwo := makeUnstructured("1", "", "v1", "ConfigMap", "generated-two", "team-c", "downstream-two", map[string]string{
+		common.GenerateTriggerUIDLabel: string(triggerTwo.UID),
+	})
+	require.NoError(t, wm.SyncWatchers("policy", triggerTwo, []*unstructured.Unstructured{destinationTwo}, false))
+	assert.Equal(t, 2, wm.sourceRefCount[keyA])
+	assert.Contains(t, wm.sourcePolicyRefs["policy"], keyA)
+
+	triggerOne.Namespace = "team-c"
+	destinationOneMoved := makeUnstructured("1", "", "v1", "ConfigMap", "generated-one-moved", "team-d", "downstream-one-moved", map[string]string{
+		common.GenerateTriggerUIDLabel: string(triggerOne.UID),
+	})
+	require.NoError(t, wm.SyncWatchers("policy", triggerOne, []*unstructured.Unstructured{destinationOneMoved}, false))
+	assert.Equal(t, 1, wm.sourceRefCount[keyA])
+	assert.Contains(t, wm.sourcePolicyRefs["policy"], keyA)
+	assert.NotNil(t, wm.namespacedWatchers[keyA].watcher)
+	assert.Equal(t, 1, wm.sourceRefCount[keyC])
+
+	require.NoError(t, wm.SyncWatchers("policy", triggerTwo, nil, false))
+	assert.Zero(t, wm.sourceRefCount[keyA])
+	assert.NotContains(t, wm.sourcePolicyRefs["policy"], keyA)
+	assert.NotContains(t, wm.namespacedWatchers, keyA)
+	assert.Equal(t, 1, wm.sourceRefCount[keyC])
 }
 
 func TestSyncWatchers(t *testing.T) {
