@@ -413,16 +413,16 @@ func TestPartialGenerationSuccessfulRetryCleansStaleSameKind(t *testing.T) {
 	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
 	watchManager := &WatchManager{
 		client: client, restMapper: mapper, log: logging.WithName("partial-success-retry"),
-		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
-			gvr: {
+		namespacedWatchers: map[watcherKey]*watcher{
+			{gvr: gvr, namespace: namespace}: {
 				watcher: watch.MockWatcher{StopFunc: func() {}},
 				metadataCache: map[types.UID]Resource{
 					old.GetUID(): {Name: old.GetName(), Namespace: namespace, Labels: labels, Hash: "old-hash", Data: old},
 				},
 			},
 		},
-		policyRefs: map[string][]schema.GroupVersionResource{policyName: {gvr}},
-		refCount:   map[schema.GroupVersionResource]int{gvr: 1},
+		namespacedPolicyRefs: map[string][]watcherKey{policyName: {{gvr: gvr, namespace: namespace}}},
+		namespacedRefCount:   map[watcherKey]int{{gvr: gvr, namespace: namespace}: 1},
 	}
 	t.Cleanup(watchManager.StopWatchers)
 	policy := &policiesv1beta1.GeneratingPolicy{
@@ -460,7 +460,7 @@ func TestPartialGenerationSuccessfulRetryCleansStaleSameKind(t *testing.T) {
 	require.Equal(t, 1, client.deletes)
 	require.NotContains(t, client.objects, "ConfigMap/"+namespace+"/old")
 	require.Contains(t, client.objects, "ConfigMap/"+namespace+"/new")
-	require.NotContains(t, watchManager.dynamicWatchers[gvr].metadataCache, old.GetUID(), "successful UID-verified cleanup must evict the stale watcher entry")
+	require.NotContains(t, watchManager.namespacedWatchers[watcherKey{gvr: gvr, namespace: namespace}].metadataCache, old.GetUID(), "successful UID-verified cleanup must evict the stale watcher entry")
 	watchManager.handleDelete(old, gvr)
 	require.NotContains(t, client.objects, "ConfigMap/"+namespace+"/old", "watch delete event must not resurrect the obsolete downstream")
 }
